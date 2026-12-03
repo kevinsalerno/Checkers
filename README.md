@@ -95,6 +95,53 @@ A custom Whitted-style tracer rendering into a `BufferedImage`:
   controller as the 2D view, with legal-move markers projected onto
   the image.
 
+## CPU opponent and matchup modes
+
+Both games can be played as **Player 1 vs Player 2 (local)**,
+**Player 1 vs CPU** (choose White/Black and Easy/Medium/Hard; the
+CPU moves first when you take the second side), or **CPU vs CPU
+(spectator)** with a 0.5s/1.0s/2.0s pace control and a Pause/Resume
+toggle. Checkers pieces are White/Black in this suite and Black
+moves first, so choosing White in checkers plays second. Spectator
+games have no player clock, so a demonstration finishes on the board
+rather than on a flag fall; changing difficulty applies to the
+current CPU game, and a search superseded by a new game, a matchup
+change, resignation or a flag fall is discarded instead of applied.
+
+`GameAi` (mirrored as `web/src/ai.js`) is a from-scratch engine —
+minimax with alpha-beta pruning, capture/promotion-first ordering
+(MVV-LVA plus developing quiets) and time-bounded iterative
+deepening, no Stockfish or other binary. Search draws every move
+from the rules engines' `legalMoves()`, so mandatory multi-jump
+chains (searched and applied step by step until the turn passes),
+castling, en passant, promotion and check evasion are legal by
+construction. Tiers: Easy is depth 2, material only, with seeded
+score jitter; Medium iterates to depth 4 within 300 ms with
+piece-square/advancement scoring; Hard iterates to depth 6 (chess)
+or 10 (checkers) within 600 ms with full heuristics (chess: bishop
+pair, pawn structure, rook files, king pawn shield, endgame king
+table and mop-up; checkers: advancement, centre, back-row defence,
+king count/centralisation, mobility), keeping the last completed
+iteration when a deeper one is cut. That is a deliberate budget:
+chess depth 4 from Kiwipete measures ~200 ms here and depth 5
+~1.6 s, so Hard normally completes depth 4 and always answers well
+under 2 s. Repetition is not re-adjudicated inside the chess tree;
+the real engine adjudicates every applied move, which is what
+guarantees games terminate.
+
+CPU searches run off the UI thread (`SwingWorker` on desktop, a
+worker thread on the web), with a "CPU is thinking..." indicator,
+the CPU's origin/destination squares highlighted in both the 2D and
+ray-traced views (purple), and the standard move/capture/check/
+win/draw sounds. In the full-stack web hub the same modes are on
+the dashboard, Player 1 vs CPU and spectator games persist in
+SQLite after every move (Save & Quit and resume, CPU turn included),
+and a `POST /api/games/:id/cpu-move` worker turn is single-flight
+per game and re-validated before it is written. CPU games never
+touch ELO; spectators cannot move or resign. The self-contained
+C++ port in `cpp_engine/` is not part of this change and remains
+two-player.
+
 ## UI, timers, sound, multiplayer
 
 - **Guidance.** Movable pieces get green rings, the selected piece a
@@ -105,6 +152,9 @@ A custom Whitted-style tracer rendering into a `BufferedImage`:
 - **Sound.** Synthesised PCM tones/noise via `javax.sound.sampled`
   (move, capture, check, win/draw, select, illegal); no audio files.
   Sound never blocks gameplay and is silent headlessly.
+- **CPU.** The matchup setup row sits under the game/view toolbar;
+  see the CPU section above. Starting a CPU game disconnects any
+  network peer, and hosting/joining forces Player 1 vs Player 2.
 - **Multiplayer.** Direct peer-to-peer over TCP sockets
   (`PeerConnection`: `MOVE`/`NEW`/`RESIGN`/`CHAT` line protocol, host
   takes the first-moving side). See the honest note below.
@@ -124,10 +174,13 @@ a WebRTC stack that does not exist.
 ## Layout
 
 - `src/` — engines (`CheckersEngine`, `ChessEngine`, `GameController`),
-  legacy facade (`Board`, `BoardObject`), ray tracer, Swing UI,
-  `PeerConnection`, `SoundEffects`, `HeadlessSimulation`, `Main`.
+  CPU opponent (`GameAi`, `CpuDifficulty`), legacy facade (`Board`,
+  `BoardObject`), ray tracer, Swing UI, `PeerConnection`,
+  `SoundEffects`, `HeadlessSimulation`, `Main`.
 - `test/` — committed headless tests (`EngineTests`,
-  `RayTracerTests`, `SimulationTests`, `PeerTests`, `RunAllTests`).
+  `RayTracerTests`, `SimulationTests`, `PeerTests`, `AiTests`,
+  `RunAllTests`). `AiTests` plays full seeded games, so the suite
+  now takes about a minute.
 - `bin/` — compiled output (Eclipse layout, as in the original repo).
 - `cpp_engine/` — self-contained C++17 port (headless rules engines,
   multi-threaded CPU ray tracer with scalable graphics settings, SDL2
@@ -153,3 +206,19 @@ a WebRTC stack that does not exist.
 - [x] Headless simulation parses moves and computes terminal states
       — 24 harness checks plus CLI exit-code checks for checkmate,
       stalemate-via-FEN, draws and illegal-move rejection.
+- [x] CPU opponent — `AiTests` (59 checks) plus `web/tests/ai.test.js`:
+  mate-in-1, check evasion, en passant, promotion and mandatory
+  jumps; a checkers multi-jump completed in one CPU turn; full
+  CPU vs CPU games for both games terminating with every move
+  checked legal (chess by checkmate/draw rules, checkers by no
+  legal move); Hard beats a seeded random-move bot as both sides
+  in both games (Java checkers 4/4, chess checkmate samples on
+  both stacks); slowest Hard move asserted under 2 s, including a
+  1 ms-budget fallback that still returns a legal move; controller
+  matchup gating (CPU-first, clicks/guidance off on CPU turns,
+  spectator clock off, stale search discarded) and, on the web,
+  persisted/resumed CPU games, worker non-blocking + single-flight
+  409, spectator game to archival, and the pre-CPU database
+  migration. UI pace/pause/thinking behaviour is wired through
+  those tested controller/API paths but was not browser- or
+  display-verified in this headless run.

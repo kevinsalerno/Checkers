@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS active_games (
   state TEXT NOT NULL,
   moves TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'active',
+  mode TEXT NOT NULL DEFAULT 'p1_vs_p2',
+  human_side TEXT,
+  cpu_difficulty TEXT,
+  last_move TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -43,6 +47,10 @@ CREATE TABLE IF NOT EXISTS matches (
   reason TEXT NOT NULL DEFAULT '',
   moves_count INTEGER NOT NULL DEFAULT 0,
   moves TEXT NOT NULL DEFAULT '[]',
+  owner_id INTEGER REFERENCES users(id),
+  mode TEXT,
+  human_side TEXT,
+  cpu_difficulty TEXT,
   played_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_games_owner ON active_games(owner_id, updated_at);
@@ -54,7 +62,39 @@ CREATE INDEX IF NOT EXISTS idx_matches_b ON matches(black_id, played_at);
 function openDb(path) {
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
+  migrate(db);
   return db;
+}
+
+/**
+ * Adds CPU-matchup columns to databases created before they existed.
+ * Existing games keep the column default 'p1_vs_p2', which is exactly
+ * what they were (solo practice / two-player); no rows are rewritten.
+ */
+function migrate(db) {
+  const wanted = {
+    active_games: {
+      mode: "TEXT NOT NULL DEFAULT 'p1_vs_p2'",
+      human_side: 'TEXT',
+      cpu_difficulty: 'TEXT',
+      last_move: 'TEXT',
+    },
+    matches: {
+      owner_id: 'INTEGER',
+      mode: 'TEXT',
+      human_side: 'TEXT',
+      cpu_difficulty: 'TEXT',
+    },
+  };
+  for (const [table, columns] of Object.entries(wanted)) {
+    const existing = new Set(
+      db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+    for (const [name, type] of Object.entries(columns)) {
+      if (!existing.has(name)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+      }
+    }
+  }
 }
 
 function publicUser(row) {
@@ -96,10 +136,13 @@ function applyElo(db, userId, elo, outcome) {
 
 // --- active games ---
 
-function createGame(db, ownerId, gameType, stateJson) {
+function createGame(db, ownerId, gameType, stateJson, setup = {}) {
   const r = db.prepare(
-    `INSERT INTO active_games (owner_id, game_type, state)
-     VALUES (?, ?, ?)`).run(ownerId, gameType, stateJson);
+    `INSERT INTO active_games
+       (owner_id, game_type, state, mode, human_side, cpu_difficulty)
+     VALUES (?, ?, ?, ?, ?, ?)`).run(ownerId, gameType, stateJson,
+    setup.mode || 'p1_vs_p2', setup.human_side || null,
+    setup.cpu_difficulty || null);
   return getGame(db, Number(r.lastInsertRowid));
 }
 
@@ -114,10 +157,17 @@ function listGamesForUser(db, userId) {
      ORDER BY updated_at DESC, id DESC`).all(userId, userId);
 }
 
-function saveGameState(db, id, stateJson, movesJson) {
-  db.prepare(
-    `UPDATE active_games SET state = ?, moves = ?, updated_at = datetime('now')
-     WHERE id = ?`).run(stateJson, movesJson, id);
+function saveGameState(db, id, stateJson, movesJson, lastMoveJson) {
+  if (lastMoveJson === undefined) {
+    db.prepare(
+      `UPDATE active_games SET state = ?, moves = ?, updated_at = datetime('now')
+       WHERE id = ?`).run(stateJson, movesJson, id);
+  } else {
+    db.prepare(
+      `UPDATE active_games SET state = ?, moves = ?, last_move = ?,
+         updated_at = datetime('now') WHERE id = ?`)
+      .run(stateJson, movesJson, lastMoveJson, id);
+  }
   return getGame(db, id);
 }
 
@@ -138,18 +188,21 @@ function deleteGame(db, id) {
 function recordMatch(db, entry) {
   const r = db.prepare(
     `INSERT INTO matches
-       (game_type, white_id, black_id, winner_id, result, reason, moves_count, moves)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+       (game_type, white_id, black_id, winner_id, result, reason, moves_count,
+        moves, owner_id, mode, human_side, cpu_difficulty)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     entry.game_type, entry.white_id, entry.black_id, entry.winner_id,
-    entry.result, entry.reason || '', entry.moves_count, entry.moves);
+    entry.result, entry.reason || '', entry.moves_count, entry.moves,
+    entry.owner_id || null, entry.mode || null, entry.human_side || null,
+    entry.cpu_difficulty || null);
   return Number(r.lastInsertRowid);
 }
 
 function listHistoryForUser(db, userId, limit = 50) {
   return db.prepare(
     `SELECT * FROM matches
-     WHERE white_id = ? OR black_id = ?
-     ORDER BY played_at DESC, id DESC LIMIT ?`).all(userId, userId, limit);
+     WHERE owner_id = ? OR white_id = ? OR black_id = ?
+     ORDER BY played_at DESC, id DESC LIMIT ?`).all(userId, userId, userId, limit);
 }
 
 module.exports = {

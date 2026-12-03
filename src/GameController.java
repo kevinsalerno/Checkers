@@ -1,5 +1,6 @@
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 /**
  * Owns game state and selection for one game, with no UI dependency,
@@ -14,6 +15,33 @@ import java.util.List;
  */
 public final class GameController {
     public enum Mode { CHECKERS, CHESS }
+
+    /** Who plays each side. Peer multiplayer is PLAYER_VS_PLAYER plus a localSide. */
+    public enum Matchup { PLAYER_VS_PLAYER, PLAYER_VS_CPU, CPU_VS_CPU }
+
+    /** One completed CPU turn (a checkers chain is several steps). */
+    public static final class CpuTurnResult {
+        public final Side side;
+        public final List<String> notations;
+        public final boolean wasCapture;
+        public final boolean givesCheck;
+        public final int fromRow;
+        public final int fromCol;
+        public final int toRow;
+        public final int toCol;
+
+        CpuTurnResult(Side side, List<String> notations, boolean wasCapture,
+                boolean givesCheck, int fromRow, int fromCol, int toRow, int toCol) {
+            this.side = side;
+            this.notations = notations;
+            this.wasCapture = wasCapture;
+            this.givesCheck = givesCheck;
+            this.fromRow = fromRow;
+            this.fromCol = fromCol;
+            this.toRow = toRow;
+            this.toCol = toCol;
+        }
+    }
 
     public enum ClickOutcome { SELECTED, MOVED, NEED_PROMOTION, CLEARED, IGNORED, ILLEGAL }
 
@@ -55,6 +83,17 @@ public final class GameController {
     private boolean resigned = false;
     private Side resignWinner;
     private String lastError = "";
+    private volatile Matchup matchup = Matchup.PLAYER_VS_PLAYER;
+    private volatile Side humanSide;
+    private volatile CpuDifficulty cpuDifficulty = CpuDifficulty.MEDIUM;
+    private Random cpuRandom = new Random();
+    private int lastMoveFromRow = -1;
+    private int lastMoveFromCol = -1;
+    private int lastMoveToRow = -1;
+    private int lastMoveToCol = -1;
+    /** Bumped by newGame/configureMatchup so a stale CPU search is discarded. */
+    private volatile long gameGeneration = 0;
+    private final Object stateLock = new Object();
 
     public GameController() {
     }
@@ -86,6 +125,13 @@ public final class GameController {
     }
 
     public void newGame(Mode newMode) {
+        synchronized (stateLock) {
+            newGameLocked(newMode);
+        }
+    }
+
+    private void newGameLocked(Mode newMode) {
+        gameGeneration++;
         mode = newMode;
         if (newMode == Mode.CHECKERS) {
             checkers = new CheckersEngine();
@@ -99,8 +145,191 @@ public final class GameController {
         timeoutOccurred = false;
         resigned = false;
         lastError = "";
-        // Keep the configured clock; do not reset localSide.
+        lastMoveFromRow = -1;
+        lastMoveFromCol = -1;
+        lastMoveToRow = -1;
+        lastMoveToCol = -1;
+        // Keep the configured clock and matchup; do not reset localSide.
         fireChange();
+    }
+
+    // ----- Matchup / CPU -----
+
+    /**
+     * Selects who plays each side. {@code human} is the human's side in
+     * PLAYER_VS_CPU (null defaults to the first-moving side); it is
+     * ignored otherwise. Any CPU search already running for the old
+     * setup is discarded via the generation counter.
+     */
+    public void configureMatchup(Matchup newMatchup, Side human,
+            CpuDifficulty difficulty) {
+        synchronized (stateLock) {
+            gameGeneration++;
+            matchup = newMatchup == null ? Matchup.PLAYER_VS_PLAYER : newMatchup;
+            humanSide = human != null ? human
+                    : (mode == Mode.CHECKERS ? Side.BLACK : Side.WHITE);
+            if (difficulty != null) {
+                cpuDifficulty = difficulty;
+            }
+            clearSelection();
+            pendingPromotion = null;
+        }
+        fireChange();
+    }
+
+    public Matchup matchup() {
+        return matchup;
+    }
+
+    public Side humanSide() {
+        return humanSide;
+    }
+
+    public CpuDifficulty cpuDifficulty() {
+        return cpuDifficulty;
+    }
+
+    /** Seeded randomness for EASY CPU play (tests); null restores a fresh source. */
+    public void setCpuRandom(Random random) {
+        cpuRandom = random == null ? new Random() : random;
+    }
+
+    public boolean isCpuTurn() {
+        if (isGameOver()) {
+            return false;
+        }
+        if (matchup == Matchup.CPU_VS_CPU) {
+            return true;
+        }
+        return matchup == Matchup.PLAYER_VS_CPU && sideToMove() != humanSide;
+    }
+
+    public boolean isHumanTurn() {
+        if (matchup == Matchup.CPU_VS_CPU) {
+            return false;
+        }
+        if (matchup == Matchup.PLAYER_VS_CPU) {
+            return sideToMove() == humanSide;
+        }
+        return localSide == null || localSide == sideToMove();
+    }
+
+    public boolean hasLastMove() {
+        return lastMoveFromRow >= 0;
+    }
+
+    public int lastMoveFromRow() { return lastMoveFromRow; }
+    public int lastMoveFromCol() { return lastMoveFromCol; }
+    public int lastMoveToRow() { return lastMoveToRow; }
+    public int lastMoveToCol() { return lastMoveToCol; }
+
+    private void recordLastMove(int fromRow, int fromCol, int toRow, int toCol) {
+        lastMoveFromRow = fromRow;
+        lastMoveFromCol = fromCol;
+        lastMoveToRow = toRow;
+        lastMoveToCol = toCol;
+    }
+
+    /**
+     * Computes and applies one full CPU turn, or returns null when it
+     * is not the CPU's turn, the game ended meanwhile (resign, flag
+     * fall), or a new game / matchup superseded the search. The search
+     * itself runs on an engine copy outside the state lock, so callers
+     * can (and the Swing UI does) run this on a background thread
+     * without freezing input or blocking newGame; only the final
+     * application is locked and re-validated.
+     */
+    public CpuTurnResult playCpuTurn(long budgetMs) {
+        final long generation;
+        final Mode snapshotMode;
+        final Side side;
+        final CpuDifficulty difficulty;
+        final CheckersEngine checkersCopy;
+        final ChessEngine chessCopy;
+        synchronized (stateLock) {
+            if (!isCpuTurn()) {
+                return null;
+            }
+            generation = gameGeneration;
+            snapshotMode = mode;
+            side = sideToMove();
+            difficulty = cpuDifficulty;
+            checkersCopy = snapshotMode == Mode.CHECKERS ? checkers.copy() : null;
+            chessCopy = snapshotMode == Mode.CHESS ? chess.copy() : null;
+        }
+        // --- search, unlocked ---
+        final List<String> notations = new ArrayList<String>();
+        final List<Object> moves = new ArrayList<Object>();
+        boolean wasCapture = false;
+        boolean givesCheck = false;
+        int fromRow = -1, fromCol = -1, toRow = -1, toCol = -1;
+        if (snapshotMode == Mode.CHESS) {
+            ChessMove move = GameAi.chooseChessMove(chessCopy, difficulty,
+                    cpuRandom, budgetMs);
+            if (move == null) {
+                return null;
+            }
+            wasCapture = chessCopy.isCapture(move);
+            chessCopy.applyMove(move);
+            givesCheck = chessCopy.inCheck();
+            moves.add(move);
+            notations.add(move.toString());
+            fromRow = move.fromRow; fromCol = move.fromCol;
+            toRow = move.toRow; toCol = move.toCol;
+        } else {
+            // One step at a time until the turn passes, so a mandatory
+            // multi-jump chain is always completed in this turn.
+            while (moves.size() < 32 && !checkersCopy.isGameOver()
+                    && checkersCopy.sideToMove() == side) {
+                CheckersMove step = GameAi.chooseCheckersMove(checkersCopy,
+                        difficulty, cpuRandom, budgetMs);
+                if (step == null) {
+                    break;
+                }
+                if (moves.isEmpty()) {
+                    fromRow = step.fromRow;
+                    fromCol = step.fromCol;
+                }
+                wasCapture = wasCapture || step.isJump();
+                checkersCopy.applyMove(step);
+                moves.add(step);
+                notations.add(step.toString());
+                toRow = step.toRow;
+                toCol = step.toCol;
+            }
+            if (moves.isEmpty()) {
+                return null;
+            }
+        }
+        // --- apply, locked and re-validated ---
+        synchronized (stateLock) {
+            if (generation != gameGeneration || mode != snapshotMode
+                    || isGameOver() || !isCpuTurn() || sideToMove() != side) {
+                return null;
+            }
+            try {
+                for (Object move : moves) {
+                    if (snapshotMode == Mode.CHESS) {
+                        chess.applyMove((ChessMove) move);
+                    } else {
+                        checkers.applyMove((CheckersMove) move);
+                    }
+                }
+            } catch (IllegalArgumentException stale) {
+                return null; // position changed under the search; discard
+            }
+            moveHistory.addAll(notations);
+            recordLastMove(fromRow, fromCol, toRow, toCol);
+            clearSelection();
+            pendingPromotion = null;
+        }
+        fireChange();
+        return new CpuTurnResult(side, notations, wasCapture, givesCheck,
+                fromRow, fromCol, toRow, toCol);
+    }
+
+    public CpuTurnResult playCpuTurn() {
+        return playCpuTurn(0L);
     }
 
     public void setClockMinutes(int minutes) {
@@ -117,6 +346,17 @@ public final class GameController {
 
     /** Advances the active player's clock; a flag fall ends the game. */
     public void tick(long elapsedMs) {
+        // Spectator mode has no player clock: a demonstration game
+        // finishes on the board, not on a flag fall.
+        if (matchup == Matchup.CPU_VS_CPU) {
+            return;
+        }
+        synchronized (stateLock) {
+            tickLocked(elapsedMs);
+        }
+    }
+
+    private void tickLocked(long elapsedMs) {
         if (isGameOver() || elapsedMs <= 0) {
             return;
         }
@@ -182,7 +422,7 @@ public final class GameController {
     }
 
     public boolean isLocalTurn() {
-        return localSide == null || localSide == sideToMove();
+        return isHumanTurn();
     }
 
     public boolean hasSelection() {
@@ -212,7 +452,7 @@ public final class GameController {
     /** Squares that hold a piece with at least one legal move. */
     public List<int[]> movableSquares() {
         List<int[]> result = new ArrayList<int[]>();
-        if (isGameOver()) {
+        if (isGameOver() || (matchup != Matchup.PLAYER_VS_PLAYER && !isHumanTurn())) {
             return result;
         }
         if (mode == Mode.CHECKERS) {
@@ -288,9 +528,15 @@ public final class GameController {
                 for (CheckersMove step : steps) {
                     moveHistory.add(step.toString());
                 }
+                if (!steps.isEmpty()) {
+                    recordLastMove(steps.get(0).fromRow, steps.get(0).fromCol,
+                            steps.get(steps.size() - 1).toRow,
+                            steps.get(steps.size() - 1).toCol);
+                }
             } else {
                 ChessMove move = chess.applyNotation(notation);
                 moveHistory.add(move.toString());
+                recordLastMove(move.fromRow, move.fromCol, move.toRow, move.toCol);
             }
             clearSelection();
             pendingPromotion = null;
@@ -315,9 +561,11 @@ public final class GameController {
                 CheckersMove step = checkers.parseSingleStep(notation);
                 checkers.applyMove(step);
                 moveHistory.add(step.toString());
+                recordLastMove(step.fromRow, step.fromCol, step.toRow, step.toCol);
             } else {
                 ChessMove move = chess.applyNotation(notation);
                 moveHistory.add(move.toString());
+                recordLastMove(move.fromRow, move.fromCol, move.toRow, move.toCol);
             }
             if (mode != Mode.CHECKERS || !checkers.isChainActive()) {
                 clearSelection();
@@ -389,6 +637,7 @@ public final class GameController {
         boolean wasJump = step.isJump();
         checkers.applyMove(step);
         moveHistory.add(step.toString());
+        recordLastMove(step.fromRow, step.fromCol, step.toRow, step.toCol);
         boolean chainContinues = checkers.isChainActive();
         if (chainContinues) {
             selectedRow = step.toRow;
@@ -405,6 +654,7 @@ public final class GameController {
         boolean wasCapture = chess.isCapture(move);
         chess.applyMove(move);
         moveHistory.add(move.toString());
+        recordLastMove(move.fromRow, move.fromCol, move.toRow, move.toCol);
         boolean givesCheck = chess.inCheck();
         clearSelection();
         fireChange();
@@ -454,7 +704,11 @@ public final class GameController {
         if (mode == Mode.CHECKERS && checkers.isChainActive()) {
             sb.append(" - complete the multi-jump");
         }
-        if (localSide != null && !isLocalTurn()) {
+        if (matchup == Matchup.CPU_VS_CPU) {
+            sb.append(" (CPU vs CPU)");
+        } else if (matchup == Matchup.PLAYER_VS_CPU && isCpuTurn()) {
+            sb.append(" (CPU)");
+        } else if (localSide != null && !isLocalTurn()) {
             sb.append(" (waiting for opponent)");
         }
         return sb.toString();

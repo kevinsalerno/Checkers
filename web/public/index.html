@@ -45,10 +45,38 @@
           <span class="pill">ELO <strong id="dash-elo"></strong></span></p>
         <p class="muted" id="dash-record"></p>
         <h3>Start a new game</h3>
+        <label>Game type
+          <select id="setup-game">
+            <option value="checkers">Checkers</option>
+            <option value="chess">Chess</option>
+          </select>
+        </label>
+        <label>Matchup
+          <select id="setup-matchup">
+            <option value="p1_vs_p2">Player 1 vs Player 2 (local)</option>
+            <option value="p1_vs_cpu">Player 1 vs CPU</option>
+            <option value="cpu_vs_cpu">CPU vs CPU (spectator)</option>
+          </select>
+        </label>
+        <label>Your side (Player 1 vs CPU)
+          <select id="setup-side">
+            <option value="white">White</option>
+            <option value="black">Black</option>
+          </select>
+        </label>
+        <label>CPU difficulty
+          <select id="setup-difficulty">
+            <option value="easy">Easy</option>
+            <option value="medium" selected>Medium</option>
+            <option value="hard">Hard</option>
+          </select>
+        </label>
         <div class="row">
-          <button id="btn-new-checkers" class="btn primary">New Checkers</button>
-          <button id="btn-new-chess" class="btn primary">New Chess</button>
+          <button id="btn-new-game" class="btn primary">New Game</button>
         </div>
+        <p class="muted small">Checkers: Black moves first, so White plays
+          second. CPU games save automatically after every move — use
+          Save &amp; Quit and resume them here later.</p>
         <h3>Join a friend's game</h3>
         <div class="row">
           <input id="join-id" type="number" min="1" placeholder="Game ID" class="short">
@@ -89,6 +117,19 @@
         </div>
       </div>
       <p id="game-status" class="status" role="status"></p>
+      <div class="row cpu-controls">
+        <span id="cpu-thinking" class="pill thinking hidden">CPU is thinking...</span>
+        <span id="spectator-controls" class="row hidden">
+          <label class="inline">Pace
+            <select id="pace-select">
+              <option value="500">0.5s per move</option>
+              <option value="1000" selected>1.0s per move</option>
+              <option value="2000">2.0s per move</option>
+            </select>
+          </label>
+          <button id="btn-pause" class="btn small">Pause</button>
+        </span>
+      </div>
       <p id="game-error" class="error" role="alert"></p>
       <div class="board-wrap">
         <div id="board" class="board" aria-label="game board"></div>

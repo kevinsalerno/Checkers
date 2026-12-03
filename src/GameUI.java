@@ -20,16 +20,20 @@ import javax.swing.JSpinner;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SpinnerNumberModel;
+import javax.swing.SwingWorker;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.event.ChangeEvent;
 import javax.swing.event.ChangeListener;
 
 /**
- * Swing UI: mode and view switching, legal-move guidance (in both
- * views), per-player countdown timers, synthesised sounds, and
- * peer-to-peer multiplayer. All rules live in {@link GameController}
- * and the engines; this class only wires controls to it.
+ * Swing UI: game type and matchup setup (Player 1 vs Player 2 local,
+ * Player 1 vs CPU, CPU vs CPU spectator), legal-move guidance (in
+ * both views), per-player countdown timers, synthesised sounds, and
+ * peer-to-peer multiplayer. CPU searches run on a SwingWorker
+ * background thread, never the event-dispatch thread. All rules live
+ * in {@link GameController} and the engines; this class only wires
+ * controls to it.
  */
 public class GameUI extends JFrame {
     private final GameController controller = new GameController();
@@ -53,11 +57,30 @@ public class GameUI extends JFrame {
     private final JSlider lightElevation = new JSlider(12, 85, 61);
     private boolean gameOverAnnounced = false;
     private Timer clockTimer;
+    private final JComboBox<String> matchupBox = new JComboBox<String>(new String[] {
+            "Player 1 vs Player 2 (local)", "Player 1 vs CPU",
+            "CPU vs CPU (spectator)" });
+    private final JComboBox<String> sideBox = new JComboBox<String>(
+            new String[] { "White", "Black" });
+    private final JComboBox<String> difficultyBox = new JComboBox<String>(
+            new String[] { "Easy", "Medium", "Hard" });
+    private final JComboBox<String> paceBox = new JComboBox<String>(
+            new String[] { "0.5s", "1.0s", "2.0s" });
+    private final JButton pauseButton = new JButton("Pause");
+    private final JButton resignButton = new JButton("Resign");
+    private final JLabel thinkingLabel = new JLabel("CPU is thinking...");
+    private boolean applyingSetup = false;
+    private boolean cpuThinking = false;
+    private boolean spectatorPaused = false;
+    private Timer paceTimer;
 
     public GameUI() {
         super("Checkers & Chess - Ray Traced");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setLayout(new BorderLayout());
+        difficultyBox.setSelectedIndex(1);
+        paceBox.setSelectedIndex(1);
+        thinkingLabel.setVisible(false);
         buildToolbar();
         buildCenter();
         buildSidePanel();
@@ -66,7 +89,13 @@ public class GameUI extends JFrame {
         controller.addChangeListener(new GameController.ChangeListener() {
             @Override
             public void onChange() {
-                refresh();
+                // CPU turns fire this from the background worker thread.
+                SwingUtilities.invokeLater(new Runnable() {
+                    @Override
+                    public void run() {
+                        refresh();
+                    }
+                });
             }
         });
         startClock();
@@ -75,7 +104,7 @@ public class GameUI extends JFrame {
 
     private void buildToolbar() {
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        bar.add(new JLabel("Mode:"));
+        bar.add(new JLabel("Game:"));
         bar.add(modeBox);
         bar.add(new JLabel("View:"));
         bar.add(viewBox);
@@ -87,14 +116,13 @@ public class GameUI extends JFrame {
             }
         });
         bar.add(newGame);
-        JButton resign = new JButton("Resign");
-        resign.addActionListener(new ActionListener() {
+        resignButton.addActionListener(new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {
                 doResign();
             }
         });
-        bar.add(resign);
+        bar.add(resignButton);
         bar.add(new JLabel("Clock (min):"));
         final JSpinner minutes = new JSpinner(new SpinnerNumberModel(10, 1, 60, 1));
         minutes.addChangeListener(new ChangeListener() {
@@ -124,7 +152,9 @@ public class GameUI extends JFrame {
         modeBox.addActionListener(new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                startNewGame(selectedMode());
+                if (!applyingSetup) {
+                    startNewGame(selectedMode());
+                }
             }
         });
         viewBox.addActionListener(new ActionListener() {
@@ -133,7 +163,102 @@ public class GameUI extends JFrame {
                 showSelectedView();
             }
         });
-        add(bar, BorderLayout.NORTH);
+        JPanel cpuBar = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        cpuBar.add(new JLabel("Matchup:"));
+        cpuBar.add(matchupBox);
+        cpuBar.add(new JLabel("Your side:"));
+        cpuBar.add(sideBox);
+        cpuBar.add(new JLabel("CPU difficulty:"));
+        cpuBar.add(difficultyBox);
+        cpuBar.add(new JLabel("Spectator pace:"));
+        cpuBar.add(paceBox);
+        cpuBar.add(pauseButton);
+        thinkingLabel.setFont(new Font("SansSerif", Font.BOLD, 13));
+        cpuBar.add(thinkingLabel);
+        matchupBox.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!applyingSetup) {
+                    startNewGame(selectedMode());
+                }
+            }
+        });
+        sideBox.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                // A different human side is a different game.
+                if (!applyingSetup
+                        && selectedMatchup() == GameController.Matchup.PLAYER_VS_CPU) {
+                    startNewGame(selectedMode());
+                }
+            }
+        });
+        difficultyBox.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!applyingSetup && controller.matchup()
+                        != GameController.Matchup.PLAYER_VS_PLAYER) {
+                    // Applies to the current CPU game too; any search in
+                    // flight for the old tier is discarded by generation.
+                    controller.configureMatchup(controller.matchup(),
+                            controller.humanSide(), selectedDifficulty());
+                    scheduleCpuIfNeeded();
+                }
+            }
+        });
+        paceBox.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!applyingSetup) {
+                    scheduleCpuIfNeeded(); // next spectator delay uses it
+                }
+            }
+        });
+        pauseButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                spectatorPaused = !spectatorPaused;
+                if (spectatorPaused && paceTimer != null) {
+                    paceTimer.stop();
+                }
+                refresh();
+                if (!spectatorPaused) {
+                    scheduleCpuIfNeeded();
+                }
+            }
+        });
+        JPanel north = new JPanel(new GridLayout(2, 1));
+        north.add(bar);
+        north.add(cpuBar);
+        add(north, BorderLayout.NORTH);
+    }
+
+    private GameController.Matchup selectedMatchup() {
+        switch (matchupBox.getSelectedIndex()) {
+            case 1: return GameController.Matchup.PLAYER_VS_CPU;
+            case 2: return GameController.Matchup.CPU_VS_CPU;
+            default: return GameController.Matchup.PLAYER_VS_PLAYER;
+        }
+    }
+
+    private Side selectedSide() {
+        return sideBox.getSelectedIndex() == 1 ? Side.BLACK : Side.WHITE;
+    }
+
+    private CpuDifficulty selectedDifficulty() {
+        switch (difficultyBox.getSelectedIndex()) {
+            case 0: return CpuDifficulty.EASY;
+            case 2: return CpuDifficulty.HARD;
+            default: return CpuDifficulty.MEDIUM;
+        }
+    }
+
+    private int selectedPaceMs() {
+        switch (paceBox.getSelectedIndex()) {
+            case 0: return 500;
+            case 2: return 2000;
+            default: return 1000;
+        }
     }
 
     private GameController.Mode selectedMode() {
@@ -296,12 +421,119 @@ public class GameUI extends JFrame {
 
     private void startNewGame(GameController.Mode mode) {
         gameOverAnnounced = false;
+        spectatorPaused = false;
+        if (paceTimer != null) {
+            paceTimer.stop();
+        }
+        GameController.Matchup matchup = selectedMatchup();
+        if (matchup != GameController.Matchup.PLAYER_VS_PLAYER && peer != null) {
+            disconnect(); // CPU games are local; no network peer
+        }
         controller.newGame(mode);
+        controller.configureMatchup(matchup, selectedSide(), selectedDifficulty());
+        if (matchup != GameController.Matchup.PLAYER_VS_PLAYER) {
+            controller.clearLocalSide();
+            netStatus.setText(matchup == GameController.Matchup.CPU_VS_CPU
+                    ? "CPU vs CPU (spectator)" : "Player 1 vs CPU ("
+                            + selectedDifficulty().label() + ")");
+        }
         if (peer != null && peer.isConnected()) {
             peer.sendNewGame(mode == GameController.Mode.CHECKERS ? "CHECKERS" : "CHESS");
         }
         showSelectedView();
         refresh();
+        scheduleCpuIfNeeded();
+    }
+
+    // ----- CPU driver (background thread; spectator pace + pause) -----
+
+    /**
+     * Starts the next CPU turn when one is due. Spectator turns wait
+     * the selected pace first; a search already in flight is never
+     * duplicated, and its completion re-checks the current game, so a
+     * new game started mid-think is picked up correctly.
+     */
+    private void scheduleCpuIfNeeded() {
+        refreshSetupControls();
+        if (cpuThinking || !controller.isCpuTurn()) {
+            return;
+        }
+        if (controller.matchup() == GameController.Matchup.CPU_VS_CPU) {
+            if (spectatorPaused) {
+                return;
+            }
+            if (paceTimer != null) {
+                paceTimer.stop();
+            }
+            paceTimer = new Timer(selectedPaceMs(), new ActionListener() {
+                @Override
+                public void actionPerformed(ActionEvent e) {
+                    if (!spectatorPaused && controller.isCpuTurn()) {
+                        startCpuWorker();
+                    }
+                }
+            });
+            paceTimer.setRepeats(false);
+            paceTimer.start();
+        } else {
+            startCpuWorker();
+        }
+    }
+
+    private void startCpuWorker() {
+        if (cpuThinking) {
+            return;
+        }
+        cpuThinking = true;
+        thinkingLabel.setVisible(true);
+        refreshSetupControls();
+        new SwingWorker<GameController.CpuTurnResult, Void>() {
+            @Override
+            protected GameController.CpuTurnResult doInBackground() {
+                return controller.playCpuTurn(); // search, off the EDT
+            }
+
+            @Override
+            protected void done() {
+                cpuThinking = false;
+                thinkingLabel.setVisible(false);
+                GameController.CpuTurnResult result = null;
+                try {
+                    result = get();
+                } catch (Exception e) {
+                    statusLabel.setText("CPU error: " + e.getMessage());
+                }
+                if (result != null && !controller.isGameOver()) {
+                    if (result.givesCheck) {
+                        SoundEffects.playCheck();
+                    } else if (result.wasCapture) {
+                        SoundEffects.playCapture();
+                    } else {
+                        SoundEffects.playMove();
+                    }
+                }
+                refresh();
+                if (controller.isGameOver() && !gameOverAnnounced
+                        && controller.matchup()
+                                != GameController.Matchup.PLAYER_VS_PLAYER) {
+                    gameOverAnnounced = true;
+                    announceGameOver(); // win/draw sound included
+                    return;
+                }
+                scheduleCpuIfNeeded();
+            }
+        }.execute();
+    }
+
+    private void refreshSetupControls() {
+        GameController.Matchup matchup = selectedMatchup();
+        sideBox.setEnabled(matchup == GameController.Matchup.PLAYER_VS_CPU);
+        difficultyBox.setEnabled(matchup != GameController.Matchup.PLAYER_VS_PLAYER);
+        paceBox.setEnabled(matchup == GameController.Matchup.CPU_VS_CPU);
+        pauseButton.setEnabled(matchup == GameController.Matchup.CPU_VS_CPU);
+        pauseButton.setText(spectatorPaused ? "Resume" : "Pause");
+        resignButton.setEnabled(controller.matchup()
+                != GameController.Matchup.CPU_VS_CPU && !controller.isGameOver());
     }
 
     private void startClock() {
@@ -352,6 +584,7 @@ public class GameUI extends JFrame {
             SoundEffects.playIllegal();
         }
         refresh();
+        scheduleCpuIfNeeded();
     }
 
     private void askPromotion() {
@@ -380,13 +613,20 @@ public class GameUI extends JFrame {
             }
         }
         refresh();
+        scheduleCpuIfNeeded();
     }
 
     private void doResign() {
-        if (controller.isGameOver()) {
-            return;
+        if (controller.isGameOver()
+                || controller.matchup() == GameController.Matchup.CPU_VS_CPU) {
+            return; // spectators stop a game with New Game, not resignation
         }
-        controller.resign(controller.sideToMove().opponent());
+        // Against the CPU the human resigns even on the CPU's turn; a
+        // search still in flight is then discarded as game-over.
+        Side winner = controller.matchup() == GameController.Matchup.PLAYER_VS_CPU
+                ? controller.humanSide().opponent()
+                : controller.sideToMove().opponent();
+        controller.resign(winner);
         if (peer != null && peer.isConnected()) {
             peer.sendResign();
         }
@@ -408,6 +648,7 @@ public class GameUI extends JFrame {
     }
 
     private void refresh() {
+        refreshSetupControls();
         statusLabel.setText(controller.statusText());
         refreshTimers();
         StringBuilder sb = new StringBuilder();
@@ -475,8 +716,10 @@ public class GameUI extends JFrame {
                         gameOverAnnounced = false;
                         controller.newGame("CHESS".equalsIgnoreCase(mode)
                                 ? GameController.Mode.CHESS : GameController.Mode.CHECKERS);
+                        applyingSetup = true;
                         modeBox.setSelectedIndex(controller.mode()
                                 == GameController.Mode.CHECKERS ? 0 : 1);
+                        applyingSetup = false;
                         refresh();
                     }
                 });
@@ -523,7 +766,16 @@ public class GameUI extends JFrame {
         };
     }
 
+    private void ensurePlayerVsPlayer() {
+        applyingSetup = true;
+        matchupBox.setSelectedIndex(0);
+        applyingSetup = false;
+        controller.configureMatchup(GameController.Matchup.PLAYER_VS_PLAYER,
+                null, selectedDifficulty());
+    }
+
     private void hostGame(int port) {
+        ensurePlayerVsPlayer();
         disconnect();
         peer = new PeerConnection(peerListener(true));
         netStatus.setText("Hosting on port " + port + " - waiting for a peer...");
@@ -531,6 +783,7 @@ public class GameUI extends JFrame {
     }
 
     private void joinGame(String host, int port) {
+        ensurePlayerVsPlayer();
         disconnect();
         peer = new PeerConnection(peerListener(false));
         netStatus.setText("Connecting to " + host + ":" + port + "...");
