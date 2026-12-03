@@ -129,6 +129,10 @@ a WebRTC stack that does not exist.
 - `test/` — committed headless tests (`EngineTests`,
   `RayTracerTests`, `SimulationTests`, `PeerTests`, `RunAllTests`).
 - `bin/` — compiled output (Eclipse layout, as in the original repo).
+- `cpp_engine/` — self-contained C++17 port (headless rules engines,
+  multi-threaded CPU ray tracer with scalable graphics settings, SDL2
+  UI, music/effects mixer, TCP multiplayer, headless simulation CLI);
+  see `cpp_engine/README.md`. Build with `make -C cpp_engine`.
 
 ## Verification checklist
 

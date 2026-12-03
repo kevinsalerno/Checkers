@@ -15,6 +15,18 @@ static std::string modeName(engine::GameController::Mode m) {
     return m == engine::GameController::Mode::Checkers ? "CHECKERS" : "CHESS";
 }
 
+// Total pieces on the board; a drop across a remote move marks a capture.
+static int totalPieces(const engine::GameController& ctl) {
+    if (ctl.mode() == engine::GameController::Mode::Checkers)
+        return ctl.checkers().countPieces(engine::Side::White) +
+               ctl.checkers().countPieces(engine::Side::Black);
+    int n = 0;
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++)
+            if (ctl.chess().pieceAt(r, c) != engine::ChessPiece::Empty) n++;
+    return n;
+}
+
 App::App() {
     hostField_.text = "127.0.0.1";
     portField_.text = "9876";
@@ -140,6 +152,10 @@ void App::onKey(AppKey key, bool pressed) {
         controller_.newGame(controller_.mode());
         if (peer_) peer_->sendNewGame(modeName(controller_.mode()));
         renderedKey_ = 0;
+    } else if (key == AppKey::KeyM) {
+        bool on = !engine::audio::isMusicEnabled();
+        engine::audio::setMusicEnabled(on);
+        setNotice(on ? "Music on" : "Music off");
     }
 }
 
@@ -235,9 +251,23 @@ void App::pumpNetQueue() {
                 break;
             }
             case NetEvent::Type::Move: {
+                int piecesBefore = totalPieces(controller_);
                 if (controller_.applyRemoteMove(e.payload)) {
-                    engine::audio::playMove();
-                    if (controller_.isGameOver()) engine::audio::playWin();
+                    // Mirror the local-move sounds: capture, check, win/draw.
+                    if (totalPieces(controller_) < piecesBefore)
+                        engine::audio::playCapture();
+                    else
+                        engine::audio::playMove();
+                    if (!controller_.isGameOver() &&
+                        controller_.mode() == engine::GameController::Mode::Chess &&
+                        controller_.chess().inCheck())
+                        engine::audio::playCheck();
+                    if (controller_.isGameOver()) {
+                        if (gameWinner().has_value())
+                            engine::audio::playWin();
+                        else
+                            engine::audio::playDraw();
+                    }
                     renderedKey_.store(0);
                 } else {
                     setNotice("Remote move rejected: " + controller_.lastError());
@@ -288,9 +318,25 @@ void App::update(double dtSeconds) {
     idleSinceInteraction_ += dtSeconds;
     if (noticeTime_ > 0) noticeTime_ -= dtSeconds;
 
-    // Per-player countdown.
+    // Per-player countdown; a flag fall gets the win/draw stinger too.
+    bool wasOver = controller_.isGameOver();
     if (screen_ == Screen::Game)
         controller_.tick(static_cast<long>(dtSeconds * 1000));
+    if (!wasOver && controller_.isGameOver()) {
+        if (gameWinner().has_value())
+            engine::audio::playWin();
+        else
+            engine::audio::playDraw();
+    }
+
+    // Background music loops during gameplay (and while the settings
+    // opened from the game are up); the menu and net setup stay quiet.
+    bool inGameplay = screen_ == Screen::Game ||
+                      (screen_ == Screen::Settings && settingsReturn_ == Screen::Game);
+    if (inGameplay)
+        engine::audio::startMusic();
+    else
+        engine::audio::stopMusic();
 
     pumpNetQueue();
     // NOTE: uiCtx_.clicked is set by onMouseUp and consumed by widgets in

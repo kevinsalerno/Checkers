@@ -41,7 +41,7 @@ endif()
 
 add_executable(run_tests
   tests/test_engines.cpp tests/test_simulation.cpp tests/test_tracer.cpp
-  tests/test_net.cpp tests/test_main.cpp ${CORE})
+  tests/test_net.cpp tests/test_audio.cpp tests/test_main.cpp ${CORE})
 target_link_libraries(run_tests PRIVATE Threads::Threads)
 if(WIN32)
   target_link_libraries(run_tests PRIVATE ws2_32)

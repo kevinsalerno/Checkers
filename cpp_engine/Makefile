@@ -15,7 +15,7 @@ SRC_CORE = src/chess_piece.cpp src/chess_move.cpp src/checkers_move.cpp \
 	src/graphics_settings.cpp src/scene_builder.cpp src/font.cpp \
 	src/ui_overlay.cpp src/app_core.cpp src/app_screens.cpp src/app_game.cpp
 SRC_TESTS = tests/test_engines.cpp tests/test_simulation.cpp tests/test_tracer.cpp \
-	tests/test_net.cpp tests/test_main.cpp
+	tests/test_net.cpp tests/test_audio.cpp tests/test_main.cpp
 
 BUILD = build
 OBJ_CORE = $(addprefix $(BUILD)/,$(SRC_CORE:.cpp=.o))
