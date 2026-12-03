@@ -6,8 +6,11 @@
  * Auth: POST /api/register, POST /api/login, GET /api/me
  * Games: GET/POST /api/games, GET /api/games/:id, PUT /api/games/:id,
  *   DELETE /api/games/:id, POST /api/games/:id/join,
- *   POST /api/games/:id/move, GET /api/games/:id/legal,
- *   POST /api/games/:id/resign
+ *   POST /api/games/:id/move, POST /api/games/:id/cpu-move,
+ *   GET /api/games/:id/legal, POST /api/games/:id/resign
+ *   Creation takes {game_type, mode?, side?, difficulty?} where mode
+ *   is p1_vs_p2 (default), p1_vs_cpu or cpu_vs_cpu; CPU turns run in
+ *   a worker thread (cpuService) and persist like any other move.
  * History: GET /api/history
  */
 
@@ -18,6 +21,7 @@ const db = require('./db');
 const auth = require('./auth');
 const game = require('./game');
 const elo = require('./elo');
+const cpuService = require('./cpuService');
 const { Hub } = require('./realtime');
 
 const USER_RE = /^[a-zA-Z0-9_-]{3,20}$/;
@@ -122,9 +126,12 @@ function withUsernames(dbHandle, matches) {
     return {
       id: m.id,
       game_type: m.game_type,
-      white: name(m.white_id),
-      black: name(m.black_id),
-      winner: name(m.winner_id),
+      white: game.seatName(m, 'white', name(m.white_id)),
+      black: game.seatName(m, 'black', name(m.black_id)),
+      winner: game.winnerName(m, m.result, name(m.winner_id)),
+      mode: m.mode || 'p1_vs_p2',
+      human_side: m.human_side || null,
+      cpu_difficulty: m.cpu_difficulty || null,
       result: m.result,
       reason: m.reason,
       moves_count: m.moves_count,
@@ -200,13 +207,14 @@ async function routeApi(dbHandle, hub, req, res, url) {
       throw Object.assign(
         new Error(`game_type must be one of: ${game.GAME_TYPES.join(', ')}`), { status: 400 });
     }
+    const setup = game.validateSetup(body, body.game_type);
     const row = db.createGame(dbHandle, user.id, body.game_type,
-      JSON.stringify(game.newEngineState(body.game_type)));
+      JSON.stringify(game.newEngineState(body.game_type)), setup);
     return sendJson(res, 201, { game: game.publicState(dbHandle, row) });
   }
 
   // --- single game sub-routes ---
-  const m = p.match(/^\/api\/games\/(\d+)(\/[a-z]+)?$/);
+  const m = p.match(/^\/api\/games\/(\d+)(\/[a-z-]+)?$/);
   if (m) {
     const id = Number(m[1]);
     const sub = m[2] || '';
@@ -217,6 +225,9 @@ async function routeApi(dbHandle, hub, req, res, url) {
     if (sub === '/join' && method === 'POST') {
       const target = db.getGame(dbHandle, id);
       if (!target) throw Object.assign(new Error('Game not found'), { status: 404 });
+      if (target.mode && target.mode !== 'p1_vs_p2') {
+        throw Object.assign(new Error('CPU games cannot be joined'), { status: 409 });
+      }
       if (target.owner_id === user.id) {
         throw Object.assign(new Error('You already play in this game'), { status: 409 });
       }
@@ -249,17 +260,63 @@ async function routeApi(dbHandle, hub, req, res, url) {
       if (typeof body.from !== 'string' || typeof body.to !== 'string') {
         throw Object.assign(new Error('Move needs {from, to} squares'), { status: 400 });
       }
-      const { engine, notation } = game.applyPlayerMove(row, user.id, body);
+      const { engine, notation, lastMove } = game.applyPlayerMove(row, user.id, body);
       const { row: updated, finished } =
-        game.persistAndMaybeFinish(dbHandle, row, engine, notation);
+        game.persistAndMaybeFinish(dbHandle, row, engine, notation, lastMove);
       const state = finished
         ? { ...game.publicState(dbHandle, { ...row, state: JSON.stringify(engine.serialize()),
-            moves: JSON.stringify([...game.moveList(row), notation]) }, engine),
+            moves: JSON.stringify([...game.moveList(row), notation]),
+            last_move: JSON.stringify(lastMove) }, engine),
             archived: true }
         : game.publicState(dbHandle, updated, engine);
       hub.broadcast(row.id, { t: 'state', game: state });
       if (finished) hub.broadcast(row.id, { t: 'finished', game: row.id, finished });
       return sendJson(res, 200, { game: state, finished });
+    }
+
+    // One full CPU turn, searched in a worker thread. The stored
+    // position is re-checked after the search (a resign/delete/save
+    // during thinking makes the result stale, never applied), and the
+    // moves are re-validated by the rules engine before persisting.
+    if (sub === '/cpu-move' && method === 'POST') {
+      if (!row.mode || row.mode === 'p1_vs_p2') {
+        throw Object.assign(new Error('Not a CPU game'), { status: 409 });
+      }
+      const engineBefore = game.hydrate(row);
+      if (engineBefore.isGameOver()) {
+        throw Object.assign(new Error('Game is already finished'), { status: 409 });
+      }
+      if (!game.isCpuTurn(row, engineBefore)) {
+        throw Object.assign(new Error('Not the CPU\'s turn'), { status: 409 });
+      }
+      const snapshot = row.state;
+      const turn = await cpuService.runCpuTurn(row.id, {
+        gameType: row.game_type,
+        state: JSON.parse(snapshot),
+        difficulty: row.cpu_difficulty || 'medium',
+      });
+      const fresh = db.getGame(dbHandle, row.id);
+      if (!fresh || fresh.state !== snapshot) {
+        throw Object.assign(
+          new Error('Game changed while the CPU was thinking'), { status: 409 });
+      }
+      if (!turn || !Array.isArray(turn.moves) || turn.moves.length === 0) {
+        throw Object.assign(new Error('CPU produced no move'), { status: 500 });
+      }
+      const { engine, notations, lastMove } = game.applyCpuMoves(fresh, turn.moves);
+      const { row: updated, finished } =
+        game.persistAndMaybeFinish(dbHandle, fresh, engine, notations, lastMove);
+      const state = finished
+        ? { ...game.publicState(dbHandle, { ...fresh,
+            state: JSON.stringify(engine.serialize()),
+            moves: JSON.stringify([...game.moveList(fresh), ...notations]),
+            last_move: JSON.stringify(lastMove) }, engine),
+            archived: true }
+        : game.publicState(dbHandle, updated, engine);
+      hub.broadcast(row.id, { t: 'state', game: state });
+      if (finished) hub.broadcast(row.id, { t: 'finished', game: row.id, finished });
+      return sendJson(res, 200,
+        { game: state, finished, cpu_moves: notations, last_move: lastMove });
     }
 
     // Save & Quit support: replace the stored position of a solo game.
@@ -271,6 +328,10 @@ async function routeApi(dbHandle, hub, req, res, url) {
       if (row.opponent_id != null) {
         throw Object.assign(
           new Error('Two-player games save automatically after each move'), { status: 409 });
+      }
+      if (row.mode && row.mode !== 'p1_vs_p2') {
+        throw Object.assign(new Error(
+          'CPU games save automatically after each move'), { status: 409 });
       }
       const body = await readJson(req);
       if (body == null || typeof body.state !== 'object') {
@@ -300,12 +361,19 @@ async function routeApi(dbHandle, hub, req, res, url) {
     }
 
     if (sub === '/resign' && method === 'POST') {
-      const creator = game.creatorSeat(row.game_type);
-      const whiteId = creator === 'white' ? row.owner_id : row.opponent_id;
-      const blackId = creator === 'black' ? row.owner_id : row.opponent_id;
-      // The resigner loses their own seat; solo players lose the side to move.
+      if (row.mode === 'cpu_vs_cpu') {
+        throw Object.assign(new Error(
+          'Spectator games cannot be resigned; delete the game instead'),
+        { status: 409 });
+      }
+      const whiteId = game.seatHolder(row, 'white');
+      const blackId = game.seatHolder(row, 'black');
+      // The resigner loses their own seat; solo players lose the side
+      // to move, and against the CPU the human resigns on either turn.
       let loserSeat;
-      if (row.opponent_id == null) {
+      if (row.mode === 'p1_vs_cpu') {
+        loserSeat = row.human_side;
+      } else if (row.opponent_id == null) {
         loserSeat = game.sideToMoveOf(row.game_type, game.hydrate(row));
       } else if (user.id === whiteId) {
         loserSeat = 'white';
@@ -333,14 +401,19 @@ async function routeApi(dbHandle, hub, req, res, url) {
         reason: 'Resignation',
         moves_count: moves.length,
         moves: JSON.stringify(moves),
+        owner_id: row.owner_id,
+        mode: row.mode || 'p1_vs_p2',
+        human_side: row.human_side || null,
+        cpu_difficulty: row.cpu_difficulty || null,
       });
       db.deleteGame(dbHandle, row.id);
       const finished = {
         match_id: matchId,
         outcome,
         reason: 'Resignation',
-        winner: winnerId == null ? null
-          : (db.findUserById(dbHandle, winnerId) || {}).username || null,
+        winner: game.winnerName(row, outcome,
+          winnerId == null ? null
+            : (db.findUserById(dbHandle, winnerId) || {}).username || null),
         elo_updated: distinct,
       };
       hub.broadcast(row.id, { t: 'finished', game: row.id, finished });
@@ -375,12 +448,13 @@ function createApp(dbHandle) {
       if (typeof msg.from !== 'string' || typeof msg.to !== 'string') {
         throw new Error('Move needs {from, to} squares');
       }
-      const { engine, notation } = game.applyPlayerMove(row, user.id, msg);
+      const { engine, notation, lastMove } = game.applyPlayerMove(row, user.id, msg);
       const { row: updated, finished } =
-        game.persistAndMaybeFinish(dbHandle, row, engine, notation);
+        game.persistAndMaybeFinish(dbHandle, row, engine, notation, lastMove);
       const state = finished
         ? { ...game.publicState(dbHandle, { ...row, state: JSON.stringify(engine.serialize()),
-            moves: JSON.stringify([...game.moveList(row), notation]) }, engine),
+            moves: JSON.stringify([...game.moveList(row), notation]),
+            last_move: JSON.stringify(lastMove) }, engine),
             archived: true }
         : game.publicState(dbHandle, updated, engine);
       return { state, finished };

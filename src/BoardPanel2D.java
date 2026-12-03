@@ -86,6 +86,18 @@ public class BoardPanel2D extends JPanel {
         for (int r = 0; r < 8; r++) {
             g2.drawString(String.valueOf(8 - r), 3, r * cell + 14);
         }
+        // Last move: origin and destination (the CPU's piece included).
+        if (controller.hasLastMove()) {
+            g2.setColor(new Color(0x6A, 0x4F, 0xC9, 110));
+            g2.fillRect(controller.lastMoveFromCol() * cell,
+                    controller.lastMoveFromRow() * cell, cell, cell);
+            g2.fillRect(controller.lastMoveToCol() * cell,
+                    controller.lastMoveToRow() * cell, cell, cell);
+            g2.setColor(new Color(0x6A, 0x4F, 0xC9));
+            g2.setStroke(new BasicStroke(4));
+            g2.drawRect(controller.lastMoveToCol() * cell + 2,
+                    controller.lastMoveToRow() * cell + 2, cell - 4, cell - 4);
+        }
         // Movable-piece rings.
         g2.setStroke(new BasicStroke(3));
         g2.setColor(new Color(0x2E, 0xA8, 0x3A));

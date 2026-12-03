@@ -9,6 +9,7 @@ public final class RunAllTests {
         failures += RayTracerTests.run();
         failures += SimulationTests.run();
         failures += PeerTests.run();
+        failures += AiTests.run();
         System.out.println("TOTAL FAILURES: " + failures);
         System.exit(failures == 0 ? 0 : 1);
     }

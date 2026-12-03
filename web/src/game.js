@@ -12,6 +12,54 @@ const db = require('./db');
 const elo = require('./elo');
 
 const GAME_TYPES = ['checkers', 'chess'];
+const MODES = ['p1_vs_p2', 'p1_vs_cpu', 'cpu_vs_cpu'];
+const DIFFICULTIES = ['easy', 'medium', 'hard'];
+
+function badRequest(message) {
+  const err = new Error(message);
+  err.status = 400;
+  return err;
+}
+
+/**
+ * Validates matchup setup from a create-game body. Defaults preserve
+ * the original behaviour: no mode means local player-vs-player, a CPU
+ * game defaults to medium and (for p1_vs_cpu) the first-moving side.
+ */
+function validateSetup(body, gameType) {
+  const mode = body.mode === undefined ? 'p1_vs_p2' : body.mode;
+  if (!MODES.includes(mode)) {
+    throw badRequest(`mode must be one of: ${MODES.join(', ')}`);
+  }
+  if (body.difficulty !== undefined && !DIFFICULTIES.includes(body.difficulty)) {
+    throw badRequest(`difficulty must be one of: ${DIFFICULTIES.join(', ')}`);
+  }
+  if (body.side !== undefined && !['white', 'black'].includes(body.side)) {
+    throw badRequest("side must be 'white' or 'black'");
+  }
+  const isCpu = mode !== 'p1_vs_p2';
+  return {
+    mode,
+    human_side: mode === 'p1_vs_cpu' ? (body.side || creatorSeat(gameType)) : null,
+    cpu_difficulty: isCpu ? (body.difficulty || 'medium') : null,
+  };
+}
+
+function cpuLabel(difficulty) {
+  return `CPU (${difficulty ? difficulty[0].toUpperCase() + difficulty.slice(1) : 'Medium'})`;
+}
+
+/** Is this seat played by the CPU in this row? */
+function isCpuSeat(row, seat) {
+  if (row.mode === 'cpu_vs_cpu') return true;
+  return row.mode === 'p1_vs_cpu' && seat !== row.human_side;
+}
+
+function isCpuTurn(row, engine) {
+  if (engine.isGameOver() || row.mode === 'p1_vs_p2' || !row.mode) return false;
+  if (row.mode === 'cpu_vs_cpu') return true;
+  return sideToMoveOf(row.game_type, engine) !== row.human_side;
+}
 
 /** Seat of the creator: the side that moves first in each game. */
 function creatorSeat(gameType) {
@@ -49,11 +97,29 @@ function sideToMoveOf(gameType, engine) {
   return engine.sideToMove();
 }
 
-/** User id holding a seat, or null. Creator holds the creator seat. */
+/** User id holding a seat, or null (CPU seat). Creator holds the creator seat. */
 function seatHolder(row, seat) {
+  if (row.mode === 'cpu_vs_cpu') return null;
+  if (row.mode === 'p1_vs_cpu') return seat === row.human_side ? row.owner_id : null;
   const creator = creatorSeat(row.game_type);
   if (seat === creator) return row.owner_id;
   return row.opponent_id;
+}
+
+/** Display name for a seat: username, CPU label, or null (open seat). */
+function seatName(row, seat, username) {
+  if (isCpuSeat(row, seat)) return cpuLabel(row.cpu_difficulty);
+  return username || null;
+}
+
+/** Winner label for a finished match row, CPU seats included. */
+function winnerName(row, outcome, username) {
+  if (outcome === 'DRAW') return null;
+  const seat = outcome === 'WHITE_WINS' ? 'white' : 'black';
+  if (!isCpuSeat(row, seat)) return username || null;
+  return row.mode === 'cpu_vs_cpu'
+    ? `${seat === 'white' ? 'White' : 'Black'} ${cpuLabel(row.cpu_difficulty)}`
+    : cpuLabel(row.cpu_difficulty);
 }
 
 /**
@@ -62,6 +128,10 @@ function seatHolder(row, seat) {
  * each side is locked to its player.
  */
 function canMoveSeat(row, userId, seat) {
+  if (row.mode === 'cpu_vs_cpu') return false; // spectators never move
+  if (row.mode === 'p1_vs_cpu') {
+    return seat === row.human_side && row.owner_id === userId;
+  }
   if (row.opponent_id == null) return row.owner_id === userId;
   return seatHolder(row, seat) === userId;
 }
@@ -85,13 +155,16 @@ function applyPlayerMove(row, userId, { from, to, promotion }) {
     throw err;
   }
   let notation;
+  let lastMove;
   try {
     if (gameType === 'chess') {
       const promo = promotion ? String(promotion).toLowerCase() : '';
       const text = `${from}${to}${promo}`;
       const move = engine.parseCoordinate(text);
+      const capture = engine.isCapture(move);
       engine.applyMove(move);
       notation = chess.moveToString(move);
+      lastMove = { from, to, side, notation, capture, check: engine.inCheck() };
     } else {
       if (promotion) {
         const err = new Error('Checkers moves take no promotion piece');
@@ -101,6 +174,7 @@ function applyPlayerMove(row, userId, { from, to, promotion }) {
       const step = engine.parseSingleStep(`${from}-${to}`);
       engine.applyStep(step);
       notation = checkers.CheckersEngine.notationFor(step);
+      lastMove = { from, to, side, notation, capture: step.capRow >= 0, check: false };
     }
   } catch (err) {
     if (err.status == null) {
@@ -110,7 +184,7 @@ function applyPlayerMove(row, userId, { from, to, promotion }) {
     }
     throw err;
   }
-  return { engine, notation };
+  return { engine, notation, lastMove };
 }
 
 /**
@@ -124,10 +198,19 @@ function publicState(dbHandle, row, engine = null) {
   const owner = db.findUserById(dbHandle, row.owner_id);
   const opp = row.opponent_id == null
     ? null : db.findUserById(dbHandle, row.opponent_id);
-  const creator = creatorSeat(gameType);
-  const names = creator === 'white'
-    ? { white: owner && owner.username, black: opp && opp.username }
-    : { white: opp && opp.username, black: owner && owner.username };
+  const usernameOf = (seat) => {
+    const id = seatHolder(row, seat);
+    if (id == null) return null;
+    if (owner && id === owner.id) return owner.username;
+    if (opp && id === opp.id) return opp.username;
+    return (db.findUserById(dbHandle, id) || {}).username || null;
+  };
+  const names = {
+    white: seatName(row, 'white', usernameOf('white')),
+    black: seatName(row, 'black', usernameOf('black')),
+  };
+  let lastMove = null;
+  try { lastMove = row.last_move ? JSON.parse(row.last_move) : null; } catch { lastMove = null; }
   const view = {
     id: row.id,
     game_type: gameType,
@@ -145,6 +228,11 @@ function publicState(dbHandle, row, engine = null) {
     white: names.white || null,
     black: names.black || null,
     has_opponent: row.opponent_id != null,
+    mode: row.mode || 'p1_vs_p2',
+    human_side: row.human_side || null,
+    cpu_difficulty: row.cpu_difficulty || null,
+    cpu_turn: isCpuTurn(row, eng),
+    last_move: lastMove,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -158,10 +246,47 @@ function publicState(dbHandle, row, engine = null) {
   return view;
 }
 
+/**
+ * Re-applies worker-computed CPU moves through the validating engine
+ * on the stored position, recomputing notation/capture/check here so
+ * nothing the worker claims is trusted. Throws on any illegal move.
+ */
+function applyCpuMoves(row, moves) {
+  const engine = hydrate(row);
+  const side = sideToMoveOf(row.game_type, engine);
+  const notations = [];
+  let capture = false;
+  let check = false;
+  let from = null;
+  let to = null;
+  for (const move of moves) {
+    if (row.game_type === 'chess') {
+      capture = engine.isCapture(move);
+      const legal = engine.applyMove(move);
+      notations.push(chess.moveToString(legal));
+      check = engine.inCheck();
+      from = chess.squareName(legal.fromRow, legal.fromCol);
+      to = chess.squareName(legal.toRow, legal.toCol);
+    } else {
+      const step = engine.applyStep(move);
+      capture = capture || step.capRow >= 0;
+      notations.push(checkers.CheckersEngine.notationFor(step));
+      if (!from) from = checkers.squareName(step.fromRow, step.fromCol);
+      to = checkers.squareName(step.toRow, step.toCol);
+    }
+  }
+  return {
+    engine,
+    notations,
+    lastMove: { from, to, side, notation: notations.join(' '), capture, check },
+  };
+}
+
 /** Legal target squares from one square, as ["e2","e4"] pairs + full moves. */
 function legalTargets(row, fromSquare) {
   const gameType = row.game_type;
   const engine = hydrate(row);
+  if (isCpuTurn(row, engine)) return []; // no human move exists to hint
   const parse = gameType === 'chess' ? chess.parseSquare : checkers.parseSquare;
   const name = gameType === 'chess' ? chess.squareName : checkers.squareName;
   const [fr, fc] = parse(fromSquare);
@@ -178,23 +303,25 @@ function legalTargets(row, fromSquare) {
  * remove the finished game from the active table.
  * Returns {row|null, finished} — row is null once archived.
  */
-function persistAndMaybeFinish(dbHandle, row, engine, notation) {
+function persistAndMaybeFinish(dbHandle, row, engine, notation, lastMove) {
   const moves = moveList(row);
-  if (notation) moves.push(notation);
+  if (Array.isArray(notation)) moves.push(...notation);
+  else if (notation) moves.push(notation);
   db.saveGameState(dbHandle, row.id, JSON.stringify(engine.serialize()),
-    JSON.stringify(moves));
+    JSON.stringify(moves),
+    lastMove === undefined ? undefined : JSON.stringify(lastMove));
   const fresh = db.getGame(dbHandle, row.id);
   if (!engine.isGameOver()) return { row: fresh, finished: null };
 
   const gameType = row.game_type;
   const outcome = engine.result();
-  const creator = creatorSeat(gameType);
-  const whiteId = creator === 'white' ? row.owner_id : row.opponent_id;
-  const blackId = creator === 'black' ? row.owner_id : row.opponent_id;
+  const whiteId = seatHolder(row, 'white'); // null for a CPU seat
+  const blackId = seatHolder(row, 'black');
   let winnerId = null;
   if (outcome === 'WHITE_WINS') winnerId = whiteId;
   else if (outcome === 'BLACK_WINS') winnerId = blackId;
 
+  // ELO only between two distinct humans: CPU games never touch it.
   const distinct = whiteId != null && blackId != null && whiteId !== blackId;
   if (distinct) {
     const w = db.findUserById(dbHandle, whiteId);
@@ -213,6 +340,10 @@ function persistAndMaybeFinish(dbHandle, row, engine, notation) {
     reason: engine.resultReason(),
     moves_count: moves.length,
     moves: JSON.stringify(moves),
+    owner_id: row.owner_id,
+    mode: row.mode || 'p1_vs_p2',
+    human_side: row.human_side || null,
+    cpu_difficulty: row.cpu_difficulty || null,
   });
   db.deleteGame(dbHandle, row.id);
   return {
@@ -221,8 +352,9 @@ function persistAndMaybeFinish(dbHandle, row, engine, notation) {
       match_id: matchId,
       outcome,
       reason: engine.resultReason(),
-      winner: winnerId == null ? null
-        : (db.findUserById(dbHandle, winnerId) || {}).username || null,
+      winner: winnerName(row, outcome,
+        winnerId == null ? null
+          : (db.findUserById(dbHandle, winnerId) || {}).username || null),
       elo_updated: distinct,
     },
   };
@@ -230,6 +362,14 @@ function persistAndMaybeFinish(dbHandle, row, engine, notation) {
 
 module.exports = {
   GAME_TYPES,
+  MODES,
+  DIFFICULTIES,
+  validateSetup,
+  cpuLabel,
+  isCpuSeat,
+  isCpuTurn,
+  seatName,
+  winnerName,
   creatorSeat,
   newEngineState,
   hydrate,
@@ -238,6 +378,7 @@ module.exports = {
   seatHolder,
   canMoveSeat,
   applyPlayerMove,
+  applyCpuMoves,
   publicState,
   legalTargets,
   persistAndMaybeFinish,

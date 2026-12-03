@@ -270,6 +270,22 @@ public class RayTracedPanel extends JPanel {
             g2.setColor(Color.BLACK);
             g2.drawOval(lx - 8, ly - 8, 16, 16);
         }
+        // Last move: origin and destination squares.
+        if (controller.hasLastMove()) {
+            g2.setColor(new Color(0x9A, 0x7F, 0xFF, 235));
+            g2.setStroke(new BasicStroke(3));
+            double[] from = projectSquare(controller.lastMoveFromRow(),
+                    controller.lastMoveFromCol(), w, h);
+            double[] to = projectSquare(controller.lastMoveToRow(),
+                    controller.lastMoveToCol(), w, h);
+            if (from != null) {
+                g2.drawRect((int) from[0] - 20, (int) from[1] - 20, 40, 40);
+            }
+            if (to != null) {
+                g2.setStroke(new BasicStroke(5));
+                g2.drawRect((int) to[0] - 22, (int) to[1] - 22, 44, 44);
+            }
+        }
         // Movable pieces.
         g2.setStroke(new BasicStroke(2));
         for (int[] sq : controller.movableSquares()) {

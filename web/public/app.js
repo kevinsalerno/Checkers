@@ -1,6 +1,10 @@
 'use strict';
 
-/* Checkers & Chess Hub browser client: auth, dashboard, boards, live play. */
+/* Checkers & Chess Hub browser client: auth, dashboard (game type +
+ * matchup setup), boards, live play, and the CPU driver. CPU searches
+ * run server-side in a worker thread; this client only asks for one
+ * turn at a time, shows the thinking indicator, and (spectator mode)
+ * paces and pauses those requests. */
 
 const $ = (id) => document.getElementById(id);
 const store = window.localStorage;
@@ -58,6 +62,7 @@ async function doAuth(mode) {
 
 function signOut() {
   api.token = null;
+  stopCpuLoop();
   closeSocket();
   currentGame = null;
   $('auth-password').value = '';
@@ -76,6 +81,7 @@ function fmtWhen(iso) {
 }
 
 async function openDashboard() {
+  stopCpuLoop();
   closeSocket();
   currentGame = null;
   try {
@@ -111,9 +117,13 @@ async function loadActive(user) {
   }
   for (const g of games) {
     const li = document.createElement('li');
-    const foe = g.has_opponent
-      ? `vs ${user.username === g.white ? g.black : g.white}`
-      : 'practice (both sides you)';
+    const foe = g.mode === 'cpu_vs_cpu'
+      ? `CPU vs CPU spectator (${g.cpu_difficulty})`
+      : g.mode === 'p1_vs_cpu'
+        ? `vs ${g.human_side === 'white' ? g.black : g.white} as ${g.human_side}`
+        : g.has_opponent
+          ? `vs ${user.username === g.white ? g.black : g.white}`
+          : 'practice (both sides you)';
     const span = document.createElement('span');
     span.innerHTML = `<strong>#${g.id}</strong> · ${g.game_type} · ${foe} · ` +
       `${g.side_to_move} to move · ${g.moves_count} moves · ` +
@@ -159,7 +169,9 @@ async function loadHistory() {
   }
   for (const m of matches) {
     const tr = document.createElement('tr');
-    const cells = [m.game_type, m.white || '—', m.black || '—', m.winner || 'draw',
+    const modeTag = m.mode && m.mode !== 'p1_vs_p2'
+      ? ` (${m.mode === 'cpu_vs_cpu' ? 'CPU vs CPU' : 'vs CPU'} ${m.cpu_difficulty || ''})` : '';
+    const cells = [m.game_type + modeTag, m.white || '—', m.black || '—', m.winner || 'draw',
       String(m.moves_count), m.reason, fmtWhen(m.played_at)];
     for (const c of cells) {
       const td = document.createElement('td');
@@ -176,6 +188,55 @@ let currentGame = null; // public state of the open game
 let selected = null; // {square, targets:[{to,promotion?}]}
 let socket = null;
 let myName = null;
+let cpuThinking = false;
+let spectatorPaused = false;
+let paceTimer = null;
+let cpuGeneration = 0; // bumped on navigation; stale replies are dropped
+let lastSounded = { id: null, moves: 0 };
+
+// ---------- Audio (synthesised, no files) ----------
+
+let audioCtx = null;
+function ensureAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch { /* audio is optional */ }
+}
+
+function tone(freq, seconds, delay = 0, type = 'sine') {
+  if (!audioCtx) return;
+  const start = audioCtx.currentTime + delay;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(0.12, start);
+  gain.gain.exponentialRampToValueAtTime(0.001, start + seconds);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(start);
+  osc.stop(start + seconds);
+}
+
+function playSound(kind) {
+  if (kind === 'capture') { tone(170, 0.16, 0, 'triangle'); tone(120, 0.2, 0.03, 'triangle'); }
+  else if (kind === 'check') { tone(880, 0.12); tone(880, 0.12, 0.15); }
+  else if (kind === 'win') { [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.18, i * 0.12)); }
+  else if (kind === 'draw') { tone(392, 0.2); tone(330, 0.28, 0.18); }
+  else tone(520, 0.09); // move
+}
+
+/** Move/capture/check/victory sound exactly once per new move count. */
+function noteGameState(g) {
+  if (!g) return;
+  if (lastSounded.id !== g.id) { lastSounded = { id: g.id, moves: g.moves_count }; return; }
+  if (g.moves_count <= lastSounded.moves) return;
+  lastSounded.moves = g.moves_count;
+  if (g.outcome !== 'IN_PROGRESS') playSound(g.outcome === 'DRAW' ? 'draw' : 'win');
+  else if (g.last_move && g.last_move.check) playSound('check');
+  else if (g.last_move && g.last_move.capture) playSound('capture');
+  else playSound('move');
+}
 
 const CHESS_GLYPHS = {
   1: '\u2659', 2: '\u2658', 3: '\u2657', 4: '\u2656', 5: '\u2655', 6: '\u2654',
@@ -187,7 +248,10 @@ function sqName(r, c) {
 }
 
 function mySide() {
-  if (!currentGame || !myName) return null;
+  if (!currentGame) return null;
+  if (currentGame.mode === 'cpu_vs_cpu') return null;
+  if (currentGame.mode === 'p1_vs_cpu') return currentGame.human_side;
+  if (!myName) return null;
   const whiteMine = currentGame.white === myName;
   const blackMine = currentGame.black === myName;
   if (whiteMine && blackMine) return 'both'; // solo practice
@@ -198,6 +262,9 @@ function mySide() {
 }
 
 async function openGame(id) {
+  ensureAudio();
+  stopCpuLoop();
+  spectatorPaused = false;
   $('game-error').textContent = '';
   selected = null;
   try {
@@ -205,9 +272,12 @@ async function openGame(id) {
     myName = user.username;
     const { game } = await api.get(`/api/games/${id}`);
     currentGame = game;
+    lastSounded = { id: game.id, moves: game.moves_count }; // no sound on resume
     show('view-game');
     renderGame();
-    connectSocket(id);
+    if (game.mode === 'p1_vs_p2') connectSocket(id);
+    else { closeSocket(); $('live-dot').textContent = 'CPU'; }
+    maybeDriveCpu();
   } catch (err) {
     $('dash-error').textContent = err.message;
     await openDashboard();
@@ -221,6 +291,9 @@ function statusText() {
     const who = g.outcome === 'DRAW' ? "Draw" : `${g.outcome === 'WHITE_WINS' ? 'White' : 'Black'} wins`;
     return `${who} — ${g.reason}`;
   }
+  if (cpuThinking) return 'CPU is thinking...';
+  if (g.mode === 'cpu_vs_cpu' && spectatorPaused) return `Paused — ${g.side_to_move} to move`;
+  if (g.cpu_turn) return `${g.side_to_move} to move — CPU to play`;
   const side = mySide();
   let extra = '';
   if (g.game_type === 'checkers' && g.chain) {
@@ -235,11 +308,19 @@ function statusText() {
 function renderGame() {
   const g = currentGame;
   if (!g) return;
+  noteGameState(g);
   const cap = g.game_type === 'checkers' ? 'Checkers' : 'Chess';
   $('game-title').textContent = `${cap} #${g.id}`;
+  const modeLabel = g.mode === 'cpu_vs_cpu' ? `CPU vs CPU spectator · ${g.cpu_difficulty}`
+    : g.mode === 'p1_vs_cpu' ? `Player 1 vs CPU (${g.cpu_difficulty}) · you are ${g.human_side}`
+    : g.has_opponent ? 'Player 1 vs Player 2'
+    : 'practice game — share the ID to invite an opponent';
   $('game-sub').textContent =
-    `${g.white || '?'} (White) vs ${g.black || '?'} (Black)` +
-    (g.has_opponent ? '' : ' · practice game — share the ID to invite an opponent');
+    `${g.white || '?'} (White) vs ${g.black || '?'} (Black) · ${modeLabel}`;
+  $('cpu-thinking').classList.toggle('hidden', !cpuThinking);
+  $('spectator-controls').classList.toggle('hidden', g.mode !== 'cpu_vs_cpu');
+  $('btn-pause').textContent = spectatorPaused ? 'Resume' : 'Pause';
+  $('btn-resign').classList.toggle('hidden', g.mode === 'cpu_vs_cpu');
   $('game-status').textContent = statusText();
   $('move-count').textContent = `(${g.moves_count})`;
 
@@ -253,6 +334,8 @@ function renderGame() {
       d.className = `sq ${((r + c) % 2 === 0) ? 'light' : 'dark'}`;
       d.dataset.square = sq;
       paintSquare(d, g, r, c);
+      if (g.last_move && g.last_move.from === sq) d.classList.add('last-from');
+      if (g.last_move && g.last_move.to === sq) d.classList.add('last-to');
       if (selected && selected.square === sq) d.classList.add('sel');
       if (selected) {
         const t = selected.targets.find((x) => x.to === sq);
@@ -324,8 +407,10 @@ function isCapture(g, fromSq, toSq) {
 }
 
 async function onSquare(r, c) {
+  ensureAudio();
   const g = currentGame;
   if (!g || g.outcome !== 'IN_PROGRESS') return;
+  if (cpuThinking || g.cpu_turn || g.mode === 'cpu_vs_cpu') return;
   const sq = sqName(r, c);
   $('game-error').textContent = '';
 
@@ -389,7 +474,7 @@ async function sendMove(from, to, promotion) {
   selected = null;
   const payload = { t: 'move', game: g.id, from, to };
   if (promotion) payload.promotion = promotion;
-  if (socket && socket.readyState === WebSocket.OPEN) {
+  if (g.mode === 'p1_vs_p2' && socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify(payload));
     return; // the server broadcasts the new state back
   }
@@ -397,9 +482,68 @@ async function sendMove(from, to, promotion) {
     const data = await api.post(`/api/games/${g.id}/move`, { from, to, promotion });
     currentGame = data.game;
     renderGame();
+    maybeDriveCpu();
   } catch (err) {
     $('game-error').textContent = err.message;
     renderGame();
+  }
+}
+
+// ---------- CPU driver (server worker; spectator pace + pause) ----------
+
+function stopCpuLoop() {
+  cpuGeneration++;
+  if (paceTimer) { clearTimeout(paceTimer); paceTimer = null; }
+}
+
+/**
+ * Asks for the next CPU turn when one is due. Spectator turns wait
+ * the selected pace first; pause stops the pending timer (a search
+ * already in flight finishes its move, then nothing else is asked).
+ */
+function maybeDriveCpu() {
+  const g = currentGame;
+  if (!g || g.outcome !== 'IN_PROGRESS' || !g.cpu_turn || cpuThinking) return;
+  if (paceTimer) { clearTimeout(paceTimer); paceTimer = null; }
+  if (g.mode === 'cpu_vs_cpu') {
+    if (spectatorPaused) return;
+    const gen = cpuGeneration;
+    const pace = Number($('pace-select').value) || 1000;
+    paceTimer = setTimeout(() => {
+      paceTimer = null;
+      if (gen === cpuGeneration && !spectatorPaused) requestCpuMove();
+    }, pace);
+  } else {
+    requestCpuMove();
+  }
+}
+
+async function requestCpuMove() {
+  const g = currentGame;
+  if (!g || cpuThinking || !g.cpu_turn) return;
+  const gen = cpuGeneration;
+  const id = g.id;
+  cpuThinking = true;
+  selected = null;
+  renderGame(); // thinking indicator + status
+  try {
+    const data = await api.post(`/api/games/${id}/cpu-move`);
+    cpuThinking = false;
+    if (gen !== cpuGeneration || !currentGame || currentGame.id !== id) {
+      maybeDriveCpu(); // navigated meanwhile: drive the game now open
+      return;
+    }
+    currentGame = data.game;
+    renderGame();
+    maybeDriveCpu();
+  } catch (err) {
+    cpuThinking = false;
+    if (gen === cpuGeneration && currentGame && currentGame.id === id) {
+      $('game-error').textContent = `CPU move failed: ${err.message}`;
+      if (currentGame) renderGame();
+    } else {
+      maybeDriveCpu();
+    }
   }
 }
 
@@ -487,8 +631,13 @@ async function saveAndQuit() {
   $('game-error').textContent = '';
   // Send the full board snapshot to the backend, then leave for the
   // dashboard. Resume later from any device via the active-games list.
+  stopCpuLoop();
   try {
-    await api.put(`/api/games/${g.id}`, { state: g.state, moves: g.moves });
+    if (g.mode !== 'p1_vs_p2') {
+      // CPU games persisted after every move, CPU turns included.
+    } else {
+      await api.put(`/api/games/${g.id}`, { state: g.state, moves: g.moves });
+    }
     $('game-status').textContent = 'Saved. See you soon!';
   } catch (err) {
     // Two-player games persist automatically after every move.
@@ -517,10 +666,21 @@ async function resign() {
 
 // ---------- Wiring ----------
 
-async function newGame(gameType) {
+function syncSetupControls() {
+  const mode = $('setup-matchup').value;
+  $('setup-side').disabled = mode !== 'p1_vs_cpu';
+  $('setup-difficulty').disabled = mode === 'p1_vs_p2';
+}
+
+async function newGame() {
+  ensureAudio();
   $('dash-error').textContent = '';
+  const mode = $('setup-matchup').value;
+  const body = { game_type: $('setup-game').value, mode };
+  if (mode === 'p1_vs_cpu') body.side = $('setup-side').value;
+  if (mode !== 'p1_vs_p2') body.difficulty = $('setup-difficulty').value;
   try {
-    const { game } = await api.post('/api/games', { game_type: gameType });
+    const { game } = await api.post('/api/games', body);
     await openGame(game.id);
   } catch (err) {
     $('dash-error').textContent = err.message;
@@ -550,12 +710,21 @@ function wire() {
     if (ev.key === 'Enter') doAuth('login');
   });
   $('btn-signout').addEventListener('click', signOut);
-  $('btn-new-checkers').addEventListener('click', () => newGame('checkers'));
-  $('btn-new-chess').addEventListener('click', () => newGame('chess'));
+  $('btn-new-game').addEventListener('click', newGame);
+  $('setup-matchup').addEventListener('change', syncSetupControls);
+  syncSetupControls();
+  $('pace-select').addEventListener('change', () => maybeDriveCpu());
+  $('btn-pause').addEventListener('click', () => {
+    spectatorPaused = !spectatorPaused;
+    if (spectatorPaused && paceTimer) { clearTimeout(paceTimer); paceTimer = null; }
+    if (currentGame) renderGame();
+    if (!spectatorPaused) maybeDriveCpu();
+  });
   $('btn-join').addEventListener('click', joinGame);
   $('btn-save-quit').addEventListener('click', saveAndQuit);
   $('btn-resign').addEventListener('click', resign);
   $('btn-back').addEventListener('click', () => {
+    stopCpuLoop();
     closeSocket();
     currentGame = null;
     openDashboard();
