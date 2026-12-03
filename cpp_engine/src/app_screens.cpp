@@ -151,6 +151,13 @@ void App::drawSettings() {
     }
     y += h + gap;
 
+    {
+        bool music = engine::audio::isMusicEnabled();
+        if (ui::toggle(display_, uiCtx_, x, y, w, h, "Music", music))
+            engine::audio::setMusicEnabled(music);
+    }
+    y += h + gap;
+
     int d3 = 0;
     static int clockMin = 10;
     if (ui::stepper(display_, uiCtx_, x, y, w, h, "Clock (min)",

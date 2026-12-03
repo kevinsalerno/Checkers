@@ -35,7 +35,9 @@ PCM audio output.
   - `app_core.cpp`, `app_screens.cpp`, `app_game.cpp`, `app.hpp` —
     menu, settings, net setup, 2D board + 3D views, timers, promotion
     dialog, background HQ/preview render worker
-  - `audio.*` — synthesised PCM effects (no audio files); silent
+  - `audio.*` — synthesised PCM music + effects (no audio files): a
+    software mixer sums a continuous looping chord bed (background
+    music during gameplay) with concurrent effect voices; silent
     without an SDL backend
   - `net.*` — TCP peer-to-peer (POSIX/Winsock), `MOVE`/`NEW`/`RESIGN`/
     `CHAT` line protocol; host takes the first-moving side
@@ -54,7 +56,7 @@ cd cpp_engine
 make            # build + run all headless tests + CLI smoke checks
 make build      # just build ./checkers and ./run_tests
 make test       # run ./run_tests + headless CLI smoke checks
-./run_tests     # EngineTests + SimulationTests + TracerTests + PeerTests
+./run_tests     # EngineTests + SimulationTests + TracerTests + PeerTests + AudioTests
 ./checkers                                # SDL2 window UI
 ./checkers --simulate chess e4 e5 Nf3     # headless, exit 0/2/1
 ./checkers --file examples/fools_mate.txt
@@ -100,13 +102,19 @@ converge to high fidelity. Settings apply live; **Save** writes
 
 ## Controls
 
-- 2D/3D toggle (button or keys `2`/`3`), `N` new game, `Esc` back/cancel.
+- 2D/3D toggle (button or keys `2`/`3`), `N` new game, `M` music on/off,
+  `Esc` back/cancel.
 - 3D: left-drag orbits, wheel zooms, right-drag moves the light;
   a plain click picks a square through the same controller as 2D.
 - Move assistance: movable pieces get green rings, the selected piece a
   gold ring, quiet destinations green dots, captures red rings — in both
   views. Per-player countdown (1–60 min) flags on time; sounds for move,
-  capture, check, win/draw, select and illegal.
+  capture, check, win/draw, select and illegal. Background music loops
+  on the game screen (Settings **Music** toggle or `M`; **Sound** mutes
+  everything). Audio goes through `audio.*`, a minimal software mixer
+  over SDL core audio (music bed + effect voices, like an SDL_mixer
+  music channel plus effect channels), so no SDL_mixer dependency or
+  audio files are needed.
 
 ## Multiplayer
 
@@ -125,7 +133,8 @@ channel would, with no relay server.
 ## Verification
 
 - `EngineTests` (97), `SimulationTests` (25), `TracerTests` (46),
-  `PeerTests` (loopback TCP, 7): 175/175 pass, no display needed
+  `PeerTests` (loopback TCP, 7), `AudioTests` (capturing-sink mixer and
+  music-loop checks, 22): 197/197 pass, no display needed
   (`make test`). `run_tests` links no SDL/graphics at all.
 - Cross-checked against the Java port: `hash01` integer stream
   bit-identical; FEN, `toRgb`, perft(1–3) = 20/400/8902, Kiwipete
